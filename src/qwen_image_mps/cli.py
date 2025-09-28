@@ -590,7 +590,7 @@ def get_device_and_dtype():
         return "cpu", torch.float32
 
 
-def get_gguf_model_path(quantization: str):
+def get_gguf_model_path(quantization: str, edit_mode=False):
     """Download and return path to GGUF quantized model.
 
     Args:
@@ -617,6 +617,23 @@ def get_gguf_model_path(quantization: str):
         "Q6_K": "qwen-image-Q6_K.gguf",
         "Q8_0": "qwen-image-Q8_0.gguf",
     }
+    if (edit_mode):
+        # Map quantization levels to filenames (lowercase 'qwen-image')
+        gguf_files = {
+            "Q2_K": "Qwen_Image_Edit-Q2_K.gguf",
+            "Q3_K_S": "Qwen_Image_Edit-Q3_K_S.gguf",
+            "Q3_K_M": "Qwen_Image_Edit-Q3_K_M.gguf",
+            "Q4_0": "Qwen_Image_Edit-Q4_0.gguf",
+            "Q4_1": "Qwen_Image_Edit-Q4_1.gguf",
+            "Q4_K_S": "Qwen_Image_Edit-Q4_K_S.gguf",
+            "Q4_K_M": "Qwen_Image_Edit-Q4_K_M.gguf",
+            "Q5_0": "Qwen_Image_Edit-Q5_0.gguf",
+            "Q5_1": "Qwen_Image_Edit-Q5_1.gguf",
+            "Q5_K_S": "Qwen_Image_Edit-Q5_K_S.gguf",
+            "Q5_K_M": "Qwen_Image_Edit-Q5_K_M.gguf",
+            "Q6_K": "Qwen_Image_Edit-Q6_K.gguf",
+            "Q8_0": "Qwen_Image_Edit-Q8_0.gguf", 
+        }
 
     if quantization not in gguf_files:
         raise ValueError(f"Unsupported quantization level: {quantization}")
@@ -625,8 +642,11 @@ def get_gguf_model_path(quantization: str):
     print(f"Downloading GGUF model with {quantization} quantization...")
 
     try:
+        repo_id="city96/Qwen-Image-gguf"
+        if edit_mode:
+            repo_id="QuantStack/Qwen-Image-Edit-GGUF"
         gguf_path = hf_hub_download(
-            repo_id="city96/Qwen-Image-gguf",
+            repo_id=repo_id,
             filename=filename,
             repo_type="model",
         )
@@ -671,115 +691,115 @@ def load_gguf_pipeline(quantization: str, device, torch_dtype, edit_mode=False):
         return None
 
     # Get GGUF model path
-    gguf_path = get_gguf_model_path(quantization)
+    gguf_path = get_gguf_model_path(quantization, edit_mode)
     if not gguf_path:
         return None
 
     # Create quantization config
     quantization_config = GGUFQuantizationConfig(compute_dtype=torch_dtype)
 
-    if edit_mode:
-        print("Note: GGUF quantized models for editing are not yet supported.")
-        print("The GGUF models from city96 are for the base Qwen-Image model only.")
-        return None
+    # Load GGUF model for generation
+    from diffusers import DiffusionPipeline
+
+    print(f"Loading GGUF quantized model ({quantization})...")
+    mem = get_total_memory_estimate(quantization)
+    if mem is not None:
+        print(
+            "Estimated on-device memory (transformer + text encoder + VAE): "
+            f"{mem['formatted']}"
+        )
     else:
-        # Load GGUF model for generation
-        from diffusers import DiffusionPipeline
+        print(
+            f"Estimated transformer memory: {get_model_size(quantization)}; "
+            "text encoder (~16.6 GB) and VAE (~1.2 GB) additionally."
+        )
 
-        print(f"Loading GGUF quantized model ({quantization})...")
-        mem = get_total_memory_estimate(quantization)
-        if mem is not None:
-            print(
-                "Estimated on-device memory (transformer + text encoder + VAE): "
-                f"{mem['formatted']}"
-            )
-        else:
-            print(
-                f"Estimated transformer memory: {get_model_size(quantization)}; "
-                "text encoder (~16.6 GB) and VAE (~1.2 GB) additionally."
-            )
+    try:
+        # Try to load using the QwenImageTransformer2DModel class
+        from diffusers.models import QwenImageTransformer2DModel
+        from diffusers.models import QwenImageEditTransformer2DModel
+        
+        config="Qwen/Qwen-Image"
+        if edit_mode:
+            config="Qwen/Qwen-Image-Edit"
 
+        print("Loading transformer from GGUF file...")
+        # Try loading with different approaches
         try:
-            # Try to load using the QwenImageTransformer2DModel class
-            from diffusers.models import QwenImageTransformer2DModel
-
-            print("Loading transformer from GGUF file...")
-            # Try loading with different approaches
+            # First try: Load with quantization config
+            transformer = QwenImageEditTransformer2DModel.from_single_file(
+                gguf_path,
+                quantization_config=quantization_config,
+                torch_dtype=torch_dtype,
+                config=config,
+                subfolder="transformer",
+            )
+        except Exception as e1:
+            print(f"First attempt failed: {e1}")
             try:
-                # First try: Load with quantization config
-                transformer = QwenImageTransformer2DModel.from_single_file(
+                # Second try: Load without quantization config
+                transformer = QwenImageEditTransformer2DModel.from_single_file(
                     gguf_path,
-                    quantization_config=quantization_config,
                     torch_dtype=torch_dtype,
-                    config="Qwen/Qwen-Image",
+                    config=config,
                     subfolder="transformer",
                 )
-            except Exception as e1:
-                print(f"First attempt failed: {e1}")
-                try:
-                    # Second try: Load without quantization config
-                    transformer = QwenImageTransformer2DModel.from_single_file(
-                        gguf_path,
-                        torch_dtype=torch_dtype,
-                        config="Qwen/Qwen-Image",
-                        subfolder="transformer",
-                    )
-                except Exception as e2:
-                    print(f"Second attempt failed: {e2}")
-                    # Third try: Load with minimal config
-                    transformer = QwenImageTransformer2DModel.from_single_file(
-                        gguf_path,
-                        torch_dtype=torch_dtype,
-                    )
+            except Exception as e2:
+                print(f"Second attempt failed: {e2}")
+                # Third try: Load with minimal config
+                transformer = QwenImageEditTransformer2DModel.from_single_file(
+                    gguf_path,
+                    torch_dtype=torch_dtype,
+                )
 
-            print("Creating pipeline with quantized transformer...")
+        print("Creating pipeline with quantized transformer...")
 
-            pipeline = DiffusionPipeline.from_pretrained(
-                "Qwen/Qwen-Image",
-                transformer=transformer,
-                torch_dtype=torch_dtype,
-            )
+        pipeline = DiffusionPipeline.from_pretrained(
+            config,
+            transformer=transformer,
+            torch_dtype=torch_dtype,
+        )
 
-            pipeline = pipeline.to(device)
+        pipeline = pipeline.to(device)
 
-            # Enable memory optimizations
-            # pipeline.enable_attention_slicing(slice_size=1)
-            # pipeline.enable_vae_slicing()
+        # Enable memory optimizations
+        # pipeline.enable_attention_slicing(slice_size=1)
+        # pipeline.enable_vae_slicing()
 
-            print(f"Successfully loaded GGUF model with {quantization} quantization")
-            return pipeline
+        print(f"Successfully loaded GGUF model with {quantization} quantization")
+        return pipeline
 
-        except (ImportError, AttributeError) as e:
-            print(f"Error: Could not import QwenImageTransformer2DModel: {e}")
-            print(
-                "This might be because your diffusers version doesn't support GGUF for Qwen-Image yet."
-            )
-            print("Falling back to standard transformer...")
+    except (ImportError, AttributeError) as e:
+        print(f"Error: Could not import QwenImageTransformer2DModel: {e}")
+        print(
+            "This might be because your diffusers version doesn't support GGUF for Qwen-Image yet."
+        )
+        print("Falling back to standard transformer...")
 
-            # Fallback: Use standard transformer and standard text encoder
-            pipeline = DiffusionPipeline.from_pretrained(
-                "Qwen/Qwen-Image",
-                torch_dtype=torch_dtype,
-            )
-            pipeline = pipeline.to(device)
-            print("Successfully loaded standard model")
-            return pipeline
+        # Fallback: Use standard transformer and standard text encoder
+        pipeline = DiffusionPipeline.from_pretrained(
+            "Qwen/Qwen-Image",
+            torch_dtype=torch_dtype,
+        )
+        pipeline = pipeline.to(device)
+        print("Successfully loaded standard model")
+        return pipeline
 
-        except Exception as e:
-            print(f"Error loading GGUF model: {e}")
-            print(
-                "The GGUF file format might not be compatible with the current diffusers implementation."
-            )
-            print("Falling back to standard transformer...")
+    except Exception as e:
+        print(f"Error loading GGUF model: {e}")
+        print(
+            "The GGUF file format might not be compatible with the current diffusers implementation."
+        )
+        print("Falling back to standard transformer...")
 
-            # Fallback: Use standard transformer and standard text encoder
-            pipeline = DiffusionPipeline.from_pretrained(
-                "Qwen/Qwen-Image",
-                torch_dtype=torch_dtype,
-            )
-            pipeline = pipeline.to(device)
-            print("Successfully loaded standard model")
-            return pipeline
+        # Fallback: Use standard transformer and standard text encoder
+        pipeline = DiffusionPipeline.from_pretrained(
+            "Qwen/Qwen-Image",
+            torch_dtype=torch_dtype,
+        )
+        pipeline = pipeline.to(device)
+        print("Successfully loaded standard model")
+        return pipeline
 
 
 def load_quantized_text_encoder(quantization: str, device, torch_dtype):
